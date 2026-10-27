@@ -1,0 +1,114 @@
+# SEGUE — stage 1: IC-LoRA on frozen LTX-2 19B dev, 10,000 steps on SEGUE-Benchmark.
+# This is the paper's training config (run "002"). Replace the /path/to/... placeholders.
+# Launch (8 GPUs, one sample each -> effective batch 8):
+#   accelerate launch --num_processes 8 packages/ltx-trainer/scripts/train.py segue/configs/train_stage1.yaml
+
+model:
+  model_path: /path/to/ltx-2-19b-dev.safetensors
+  text_encoder_path: /path/to/gemma-3-12b-it-qat-q4_0-unquantized
+  training_mode: lora
+  load_checkpoint: null
+
+lora:
+  rank: 128
+  alpha: 128
+  dropout: 0.0
+  target_modules:            # every transformer block: self-/cross-attention q,k,v,out + both FFN projections
+    - attn1.to_k
+    - attn1.to_q
+    - attn1.to_v
+    - attn1.to_out.0
+    - attn2.to_k
+    - attn2.to_q
+    - attn2.to_v
+    - attn2.to_out.0
+    - ff.net.0.proj
+    - ff.net.2
+
+training_strategy:
+  name: flexible
+  video:
+    is_generated: true
+    latents_dir: latents                     # keys into each sample row's `paths` (see segue/DATA.md)
+    cond_clean_latents_dir: cond_clean_latents   # isolation-encoded endpoint anchors (causal-VAE fix)
+    conditions:
+      - type: reference                      # the demonstration clip, concatenated as tokens
+        latents_dir: reference_latents
+        probability: 1.0                     # no reference dropout
+        attention: one_way                   # reference tokens attend only to themselves
+      - type: mask                           # per-sample endpoint setting (start / end / none)
+        mask_dir: masks
+        probability: 1.0
+
+data:
+  sample_list: /path/to/segue_benchmark/samples.jsonl
+  stratum_weights_pct:                       # realised by the stratified sampler, asserted at start
+    S0: 5.0
+    S1: 12.0
+    S2a: 34.36059
+    S2b: 35.63941
+    S4: 13.0
+  sampler_seed: 42
+  sampler_epoch_size: null                   # default: number of rows in sample_list
+  verify_sample_files: true                  # stat every referenced file at startup; fail closed
+  num_dataloader_workers: 4
+
+optimization:
+  learning_rate: 1.0e-4
+  steps: 10000
+  batch_size: 1
+  gradient_accumulation_steps: 1             # effective batch 8 via 8 data-parallel ranks
+  max_grad_norm: 1.0
+  optimizer_type: adamw
+  scheduler_type: linear                     # 1.0 -> 0.1 of the lr over the run, no warmup
+  scheduler_params: {}
+  enable_gradient_checkpointing: true
+
+flow_matching:
+  timestep_sampling_mode: shifted_logit_normal
+  timestep_sampling_params: {}
+
+acceleration:
+  mixed_precision_mode: bf16
+  quantization: null
+  load_text_encoder_in_8bit: false
+  offload_optimizer_during_validation: true
+
+checkpoints:
+  interval: 500
+  keep_last_n: -1
+  precision: bfloat16
+
+validation:
+  interval: 1500
+  skip_initial_validation: false
+  inference_steps: 30
+  guidance_scale: 4.0
+  stg_scale: 1.0
+  stg_blocks: [29]
+  stg_mode: stg_v
+  video_dims: [480, 640, 121]                # width, height, frames
+  frame_rate: 24.0
+  seed: 42
+  generate_audio: false
+  negative_prompt: "worst quality, inconsistent motion, distorted, jittery"
+  samples:                                   # edit: a few held-out (reference, endpoint) cases
+    - prompt: "A hiker in a light purple shirt and olive trousers walks across a bright rocky mountain slope. sksz."
+      conditions:
+        - type: prefix
+          video: /path/to/val/start_window.mp4   # first 9 frames of the start clip (segue/windows.py)
+          num_frames: 9
+        - type: reference
+          video: /path/to/val/reference.mp4
+          downscale_factor: 1
+          temporal_scale_factor: 1
+          include_in_output: false
+          attention: one_way
+
+seed: 42
+output_dir: /path/to/outputs/segue_stage1
+
+wandb:
+  enabled: false
+hub:
+  push_to_hub: false

@@ -1,0 +1,981 @@
+# Modified by the SEGUE authors (2026). Changes are described in MODIFICATIONS.md at the repository root.
+from pathlib import Path
+from typing import Annotated, Literal, Union
+
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationInfo, field_validator, model_validator
+
+from ltx_trainer.quantization import QuantizationOptions
+from ltx_trainer.training_strategies.base_strategy import TrainingStrategyConfigBase
+from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
+from ltx_trainer.training_strategies.text_to_video import TextToVideoConfig
+from ltx_trainer.training_strategies.video_to_video import VideoToVideoConfig
+
+
+class ConfigBaseModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# =============================================================================
+# Validation Condition Types
+# =============================================================================
+
+
+class FirstFrameConditionConfig(ConfigBaseModel):
+    """First-frame conditioning (intrinsic, latent_idx=0). Always targets video.
+    If image_or_video points to a video file, the first frame is automatically extracted.
+    """
+
+    type: Literal["first_frame"] = "first_frame"
+    image_or_video: str | Path
+
+
+class PrefixConditionConfig(ConfigBaseModel):
+    """Prefix conditioning for temporal extension (intrinsic). Exactly one of video/audio must be set."""
+
+    type: Literal["prefix"] = "prefix"
+    video: str | None = None
+    audio: str | None = None
+    num_frames: int | None = Field(
+        default=None,
+        ge=1,
+        description="Number of pixel frames for video prefix. Must satisfy num_frames %% 8 == 1.",
+    )
+    duration: float | None = Field(default=None, gt=0, description="Duration in seconds for audio prefix")
+
+    @model_validator(mode="after")
+    def validate_exactly_one_modality(self) -> "PrefixConditionConfig":
+        if (self.video is None) == (self.audio is None):
+            raise ValueError("Exactly one of 'video' or 'audio' must be set for prefix condition")
+        return self
+
+    @model_validator(mode="after")
+    def validate_num_frames_constraint(self) -> "PrefixConditionConfig":
+        if self.video is not None and self.num_frames is not None and self.num_frames % 8 != 1:
+            raise ValueError(
+                f"num_frames ({self.num_frames}) must satisfy num_frames % 8 == 1 "
+                f"for video prefix (e.g., 1, 9, 17, 25, ...)"
+            )
+        return self
+
+
+class SuffixConditionConfig(ConfigBaseModel):
+    """Suffix conditioning for temporal extension (intrinsic). Exactly one of video/audio must be set."""
+
+    type: Literal["suffix"] = "suffix"
+    video: str | None = None
+    audio: str | None = None
+    num_frames: int | None = Field(
+        default=None,
+        ge=1,
+        description="Number of pixel frames for video suffix. Must satisfy num_frames %% 8 == 0.",
+    )
+    duration: float | None = Field(default=None, gt=0, description="Duration in seconds for audio suffix")
+
+    @model_validator(mode="after")
+    def validate_exactly_one_modality(self) -> "SuffixConditionConfig":
+        if (self.video is None) == (self.audio is None):
+            raise ValueError("Exactly one of 'video' or 'audio' must be set for suffix condition")
+        return self
+
+    @model_validator(mode="after")
+    def validate_num_frames_constraint(self) -> "SuffixConditionConfig":
+        if self.video is not None and self.num_frames is not None and self.num_frames % 8 != 0:
+            raise ValueError(
+                f"num_frames ({self.num_frames}) must satisfy num_frames % 8 == 0 "
+                f"for video suffix (e.g., 8, 16, 24, 32, ...)"
+            )
+        return self
+
+
+class SpatialCropConditionConfig(ConfigBaseModel):
+    """Spatial crop conditioning for outpainting (intrinsic, video only)."""
+
+    type: Literal["spatial_crop"] = "spatial_crop"
+    video: str
+    spatial_region: tuple[int, int, int, int] = Field(
+        ..., description="Spatial crop region as (y1, x1, y2, x2) in pixel coordinates"
+    )
+
+
+class MaskConditionConfig(ConfigBaseModel):
+    """Mask-based conditioning for inpainting (intrinsic). Exactly one of video/audio must be set."""
+
+    type: Literal["mask"] = "mask"
+    video: str | None = None
+    audio: str | None = None
+    mask: str
+
+    @model_validator(mode="after")
+    def validate_exactly_one_modality(self) -> "MaskConditionConfig":
+        if (self.video is None) == (self.audio is None):
+            raise ValueError("Exactly one of 'video' or 'audio' must be set for mask condition")
+        return self
+
+
+class ReferenceConditionConfig(ConfigBaseModel):
+    """Reference conditioning (IC-LoRA style concatenation). Exactly one of video/audio must be set."""
+
+    type: Literal["reference"] = "reference"
+    video: str | None = None
+    audio: str | None = None
+    downscale_factor: int = Field(default=1, ge=1)
+    temporal_scale_factor: int = Field(default=1, ge=1)
+    include_in_output: bool = False
+    attention: Literal["bidirectional", "one_way"] = Field(
+        default="bidirectional",
+        description="Direction of reference<->target self-attention at inference. MUST match the "
+        "`attention` setting the adapter was trained with (FlexibleStrategy ReferenceConditionConfig); "
+        "a one-way-trained adapter run bidirectionally, or the reverse, is a train/inference mismatch.",
+    )
+    dcg_null_video: str | None = Field(
+        default=None,
+        description="DCG (demonstration-contrastive guidance): path to the clip whose OWN start/end "
+        "endpoints build the content-matched NULL reference N_R (a crossfade). When None (default), "
+        "N_R is built from this condition's own `video`. Set it to a DIFFERENT clip only for the "
+        "swapped-reference DCG arm, where the positive branch reads a wrong-operator reference "
+        "(`video`) while the null branch keeps the MATCHED clip's crossfade (the shared-null "
+        "seatbelt). Inert unless ValidationConfig.dcg_scale is set. Default None keeps every "
+        "non-DCG run byte-identical.",
+    )
+
+    @model_validator(mode="after")
+    def validate_exactly_one_modality(self) -> "ReferenceConditionConfig":
+        if (self.video is None) == (self.audio is None):
+            raise ValueError("Exactly one of 'video' or 'audio' must be set for reference condition")
+        return self
+
+
+class VideoToAudioConditionConfig(ConfigBaseModel):
+    """Video-to-audio — video is provided as frozen cross-modal conditioning.
+    The video is kept clean (sigma=0) and influences audio generation via cross-modal attention.
+    """
+
+    type: Literal["video_to_audio"] = "video_to_audio"
+    video: str
+
+
+class AudioToVideoConditionConfig(ConfigBaseModel):
+    """Audio-to-video — audio is provided as frozen cross-modal conditioning.
+    The audio is kept clean (sigma=0) and influences video generation via cross-modal attention.
+    """
+
+    type: Literal["audio_to_video"] = "audio_to_video"
+    audio: str
+
+
+ValidationCondition = Annotated[
+    Union[
+        FirstFrameConditionConfig,
+        PrefixConditionConfig,
+        SuffixConditionConfig,
+        SpatialCropConditionConfig,
+        MaskConditionConfig,
+        ReferenceConditionConfig,
+        VideoToAudioConditionConfig,
+        AudioToVideoConditionConfig,
+    ],
+    Field(discriminator="type"),
+]
+
+
+def _condition_targets_video(cond: ValidationCondition) -> bool:
+    """Check if a validation condition targets the video modality."""
+    if cond.type in ("first_frame", "spatial_crop", "video_to_audio"):
+        return True
+    if cond.type in ("prefix", "suffix", "mask", "reference"):
+        return getattr(cond, "video", None) is not None
+    return False
+
+
+def _condition_targets_audio(cond: ValidationCondition) -> bool:
+    """Check if a validation condition targets the audio modality."""
+    if cond.type == "audio_to_video":
+        return True
+    if cond.type in ("prefix", "suffix", "mask", "reference"):
+        return getattr(cond, "audio", None) is not None
+    return False
+
+
+class ValidationSample(ConfigBaseModel):
+    """Configuration for a single validation sample — fully self-describing."""
+
+    prompt: str
+    conditions: list[ValidationCondition] = Field(default_factory=list)
+
+    video_dims: tuple[int, int, int] | None = Field(
+        default=None,
+        description="Per-sample override for (width, height, frames). None = inherit from ValidationConfig.",
+    )
+    seed: int | None = Field(
+        default=None,
+        description="Per-sample override for random seed. None = inherit from ValidationConfig.",
+    )
+
+    @field_validator("video_dims")
+    @classmethod
+    def validate_video_dims(cls, v: tuple[int, int, int] | None) -> tuple[int, int, int] | None:
+        if v is None:
+            return v
+        width, height, frames = v
+        if width % 32 != 0:
+            raise ValueError(f"Width ({width}) must be divisible by 32")
+        if height % 32 != 0:
+            raise ValueError(f"Height ({height}) must be divisible by 32")
+        if frames % 8 != 1:
+            raise ValueError(f"Frames ({frames}) must satisfy frames % 8 == 1 for LTX-2 (e.g., 1, 9, 17, 25, ...)")
+        return v
+
+    @model_validator(mode="after")
+    def validate_frozen_modality_conflicts(self) -> "ValidationSample":
+        frozen_types = {c.type for c in self.conditions if c.type in ("video_to_audio", "audio_to_video")}
+
+        if "video_to_audio" in frozen_types and "audio_to_video" in frozen_types:
+            raise ValueError(
+                "Cannot have both video_to_audio and audio_to_video conditions — nothing would be generated"
+            )
+
+        if "video_to_audio" in frozen_types:
+            for c in self.conditions:
+                if c.type != "video_to_audio" and _condition_targets_video(c):
+                    raise ValueError(
+                        f"Cannot use video-targeting '{c.type}' condition when video is frozen (video_to_audio)"
+                    )
+
+        if "audio_to_video" in frozen_types:
+            for c in self.conditions:
+                if c.type != "audio_to_video" and _condition_targets_audio(c):
+                    raise ValueError(
+                        f"Cannot use audio-targeting '{c.type}' condition when audio is frozen (audio_to_video)"
+                    )
+
+        return self
+
+
+class ModelConfig(ConfigBaseModel):
+    """Configuration for the base model and training mode"""
+
+    model_path: str | Path = Field(
+        ...,
+        description="Model path - local path to safetensors checkpoint file",
+    )
+
+    text_encoder_path: str | Path | None = Field(
+        default=None,
+        description="Path to text encoder (required for LTX-2/Gemma models, optional for LTXV/T5 models)",
+    )
+
+    training_mode: Literal["lora", "full"] = Field(
+        default="lora",
+        description="Training mode - either LoRA fine-tuning or full model fine-tuning",
+    )
+
+    load_checkpoint: str | Path | None = Field(
+        default=None,
+        description="Path to a checkpoint file or directory to load from. "
+        "If a directory is provided, the latest checkpoint will be used.",
+    )
+
+    @field_validator("model_path")
+    @classmethod
+    def validate_model_path(cls, v: str | Path) -> str | Path:
+        """Validate that model_path is either a valid URL or an existing local path."""
+        is_url = str(v).startswith(("http://", "https://"))
+
+        if is_url:
+            raise ValueError(f"Model path cannot be a URL: {v}")
+
+        if not Path(v).exists():
+            raise ValueError(f"Model path does not exist: {v}")
+
+        return v
+
+
+class LoraConfig(ConfigBaseModel):
+    """Configuration for LoRA fine-tuning"""
+
+    rank: int = Field(
+        default=64,
+        description="Rank of LoRA adaptation",
+        ge=2,
+    )
+
+    alpha: int = Field(
+        default=64,
+        description="Alpha scaling factor for LoRA",
+        ge=1,
+    )
+
+    dropout: float = Field(
+        default=0.0,
+        description="Dropout probability for LoRA layers",
+        ge=0.0,
+        le=1.0,
+    )
+
+    target_modules: list[str] = Field(
+        default=["to_k", "to_q", "to_v", "to_out.0"],
+        description="List of modules to target with LoRA",
+    )
+
+
+def _get_strategy_discriminator(v: dict | TrainingStrategyConfigBase) -> str:
+    """Discriminator function for strategy config union."""
+    if isinstance(v, dict):
+        return v.get("name", "text_to_video")
+    return v.name
+
+
+# Union type for all strategy configs with discriminator
+TrainingStrategyConfig = Annotated[
+    Annotated[TextToVideoConfig, Tag("text_to_video")]
+    | Annotated[VideoToVideoConfig, Tag("video_to_video")]
+    | Annotated[FlexibleStrategyConfig, Tag("flexible")],
+    Discriminator(_get_strategy_discriminator),
+]
+
+
+class OptimizationConfig(ConfigBaseModel):
+    """Configuration for optimization parameters"""
+
+    learning_rate: float = Field(
+        default=5e-4,
+        description="Learning rate for optimization",
+    )
+
+    steps: int = Field(
+        default=3000,
+        description="Number of training steps",
+    )
+
+    batch_size: int = Field(
+        default=2,
+        description="Batch size for training",
+    )
+
+    gradient_accumulation_steps: int = Field(
+        default=1,
+        description="Number of steps to accumulate gradients",
+    )
+
+    max_grad_norm: float = Field(
+        default=1.0,
+        description="Maximum gradient norm for clipping",
+    )
+
+    optimizer_type: Literal["adamw", "adamw8bit"] = Field(
+        default="adamw",
+        description="Type of optimizer to use for training",
+    )
+
+    scheduler_type: Literal[
+        "constant",
+        "linear",
+        "cosine",
+        "cosine_with_restarts",
+        "polynomial",
+        "step",
+        "wsd",
+    ] = Field(
+        default="linear",
+        description="Type of scheduler to use for training",
+    )
+
+    scheduler_params: dict = Field(
+        default_factory=dict,
+        description="Parameters for the scheduler",
+    )
+
+    enable_gradient_checkpointing: bool = Field(
+        default=False,
+        description="Enable gradient checkpointing to save memory at the cost of slower training",
+    )
+
+
+class AccelerationConfig(ConfigBaseModel):
+    """Configuration for hardware acceleration and compute optimization"""
+
+    mixed_precision_mode: Literal["no", "fp16", "bf16"] | None = Field(
+        default="bf16",
+        description="Mixed precision training mode",
+    )
+
+    quantization: QuantizationOptions | None = Field(
+        default=None,
+        description="Quantization precision to use",
+    )
+
+    load_text_encoder_in_8bit: bool = Field(
+        default=False,
+        description="Whether to load the text encoder in 8-bit precision to save memory",
+    )
+
+    offload_optimizer_during_validation: bool = Field(
+        default=False,
+        description="Offload optimizer state to CPU before validation video sampling and reload "
+        "it afterwards, to free VRAM for inference. Useful when optimizer state is large "
+        "(e.g. AdamW for full fine-tuning or high-rank LoRA) and validation OOMs because the "
+        "VAE decoder + transformer + optimizer state cannot coexist on the GPU. Has no effect "
+        "for FSDP (sharded state). Disabled by default.",
+    )
+
+
+class DataConfig(ConfigBaseModel):
+    """Configuration for data loading and processing"""
+
+    preprocessed_data_root: str | None = Field(
+        default=None,
+        description="Path to folder containing preprocessed training data (directory-scanning "
+        "mode). Ignored when sample_list is set.",
+    )
+
+    sample_list: str | None = Field(
+        default=None,
+        description="Path to a samples.jsonl declaring every training row explicitly: per-source "
+        "file paths relative to the list's own directory. Replaces directory scanning; a missing "
+        "file is a hard error, never a silently skipped sample.",
+    )
+
+    stratum_weights_pct: dict[str, float] | None = Field(
+        default=None,
+        description="Per-stratum mix weights in percent (must sum to 100), realised exactly by a "
+        "stratified sampler instead of physical duplication. Requires sample_list whose rows carry "
+        "a 'stratum' field. Change weights here — the dataset never needs rebuilding.",
+    )
+
+    sampler_epoch_size: int | None = Field(
+        default=None,
+        ge=1,
+        description="Slots per stratified-sampler epoch (default: the number of rows in sample_list).",
+    )
+
+    sampler_seed: int = Field(
+        default=42,
+        description="Seed for the stratified sampler; the index sequence is a pure function of "
+        "(seed, epoch).",
+    )
+
+    verify_sample_files: bool = Field(
+        default=True,
+        description="Stat every distinct file referenced by sample_list at startup and fail "
+        "closed on any missing file.",
+    )
+
+    num_dataloader_workers: int = Field(
+        default=2,
+        description="Number of background processes for data loading (0 means synchronous loading)",
+        ge=0,
+    )
+
+    @field_validator("preprocessed_data_root")
+    @classmethod
+    def validate_preprocessed_data_root(cls, v: str | None) -> str | None:
+        """Validate that preprocessed_data_root exists."""
+        if v is None:
+            return None
+        path = Path(v).expanduser().resolve()
+        if not path.exists():
+            raise ValueError(f"Dataset path does not exist: {v}")
+        if not path.is_dir():
+            raise ValueError(f"Dataset path is not a directory: {v}")
+        return str(path)
+
+    @field_validator("sample_list")
+    @classmethod
+    def validate_sample_list(cls, v: str | None) -> str | None:
+        """Validate that sample_list exists."""
+        if v is None:
+            return None
+        path = Path(v).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"Sample list does not exist: {v}")
+        return str(path)
+
+    @model_validator(mode="after")
+    def validate_data_source_mode(self) -> "DataConfig":
+        if self.preprocessed_data_root is None and self.sample_list is None:
+            raise ValueError("Either preprocessed_data_root or sample_list must be set")
+        if self.stratum_weights_pct is not None:
+            if self.sample_list is None:
+                raise ValueError("stratum_weights_pct requires sample_list")
+            total = sum(self.stratum_weights_pct.values())
+            if abs(total - 100.0) > 1e-6:
+                raise ValueError(f"stratum_weights_pct sums to {total!r}, not 100")
+        return self
+
+
+class ValidationConfig(ConfigBaseModel):
+    """Configuration for validation during training"""
+
+    # Per-sample configuration (new format — preferred)
+    samples: list[ValidationSample] = Field(
+        default_factory=list,
+        description="List of validation samples. Each sample is fully self-describing with its own "
+        "prompt, conditions, and optional overrides. Replaces prompts/images/reference_videos.",
+    )
+
+    # Legacy fields (deprecated — converted to samples internally via convert_legacy_format)
+    prompts: list[str] = Field(
+        default_factory=list,
+        description="[DEPRECATED: use 'samples' instead] List of prompts to use for validation",
+    )
+
+    negative_prompt: str = Field(
+        default="worst quality, inconsistent motion, blurry, jittery, distorted",
+        description="Negative prompt to use for validation examples",
+    )
+
+    images: list[str] | None = Field(
+        default=None,
+        description="[DEPRECATED: use 'samples' with first_frame conditions] "
+        "List of image paths to use for validation. "
+        "One image path must be provided for each validation prompt",
+    )
+
+    reference_videos: list[str] | None = Field(
+        default=None,
+        description="[DEPRECATED: use 'samples' with reference conditions] "
+        "List of reference video paths to use for validation. "
+        "One video path must be provided for each validation prompt",
+    )
+
+    reference_downscale_factor: int = Field(
+        default=1,
+        description="[DEPRECATED: use downscale_factor on ReferenceCondition] "
+        "Downscale factor for reference videos in IC-LoRA validation. "
+        "When > 1, reference videos are processed at 1/n resolution (e.g., 2 means half resolution). "
+        "Must match the factor used during dataset preprocessing.",
+        ge=1,
+    )
+
+    video_dims: tuple[int, int, int] = Field(
+        default=(960, 544, 97),
+        description="Dimensions of validation videos (width, height, frames). "
+        "Width and height must be divisible by 32. Frames must satisfy frames % 8 == 1 for LTX-2.",
+    )
+
+    @field_validator("video_dims")
+    @classmethod
+    def validate_video_dims(cls, v: tuple[int, int, int]) -> tuple[int, int, int]:
+        """Validate video dimensions for LTX-2 compatibility."""
+        width, height, frames = v
+
+        if width % 32 != 0:
+            raise ValueError(f"Width ({width}) must be divisible by 32")
+        if height % 32 != 0:
+            raise ValueError(f"Height ({height}) must be divisible by 32")
+        if frames % 8 != 1:
+            raise ValueError(f"Frames ({frames}) must satisfy frames % 8 == 1 for LTX-2 (e.g., 1, 9, 17, 25, ...)")
+
+        return v
+
+    frame_rate: float = Field(
+        default=25.0,
+        description="Frame rate for validation videos",
+        gt=0,
+    )
+
+    seed: int = Field(
+        default=42,
+        description="Random seed used when sampling validation videos",
+    )
+
+    inference_steps: int = Field(
+        default=50,
+        description="Number of inference steps for validation",
+        gt=0,
+    )
+
+    interval: int | None = Field(
+        default=100,
+        description="Number of steps between validation runs. If None, validation is disabled.",
+        gt=0,
+    )
+
+    guidance_scale: float = Field(
+        default=4.0,
+        description="CFG guidance scale to use during validation",
+        ge=1.0,
+    )
+
+    stg_scale: float = Field(
+        default=1.0,
+        description="STG (Spatio-Temporal Guidance) scale. 0.0 disables STG. "
+        "Recommended value is 1.0. STG is combined with CFG for improved video quality.",
+        ge=0.0,
+    )
+
+    stg_blocks: list[int] | None = Field(
+        default=[29],
+        description="Which transformer blocks to perturb for STG. "
+        "None means all blocks are perturbed. Recommended for LTX-2: [29].",
+    )
+
+    stg_mode: Literal["stg_av", "stg_v"] = Field(
+        default="stg_av",
+        description="STG mode: 'stg_av' skips both audio and video self-attention, "
+        "'stg_v' skips only video self-attention.",
+    )
+
+    # --- DCG (demonstration-contrastive guidance) --------------------------------------------
+    # Reference-axis classifier-free guidance. A second forward on the SAME (x_t, t) with the
+    # reference tokens swapped for a content-matched null N_R, combined at the x0 level:
+    #   denoised = v(x|N_R) + w * (v(x|V_R) - v(x|N_R)).
+    # Default OFF (dcg_scale=None) => the second forward never runs => byte-identical behaviour.
+    dcg_scale: float | None = Field(
+        default=None,
+        description="DCG weight w. None (default) disables DCG entirely (no second forward, "
+        "byte-identical to the un-instrumented runner). 0.0 => output is the null-only prediction; "
+        "1.0 => output equals the matched-reference baseline; >1.0 amplifies the reference signal.",
+    )
+    dcg_rescale: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Optional CFG-style std rescale mix in [0, 1] applied to the DCG-guided x0 to "
+        "bound large w (0.0 = off; blends the guided prediction toward the positive branch's "
+        "per-sample std). Kept OFF for identity tests.",
+    )
+    dcg_null_kind: Literal["crossfade", "vae_lerp", "identity", "endpoint_only", "target_x0", "hold_swap", "hold_start"] = Field(
+        default="crossfade",
+        description="How the null / negative branch is built. 'crossfade' = swap the reference tokens "
+        "for the pixel-space crossfade of the reference's own endpoints (the real null). 'vae_lerp' = "
+        "swap the reference tokens for a VAE-LATENT dissolve: linear interpolation between the "
+        "reference's first and last latent frame across the temporal latent axis (built directly from "
+        "the reference's own encoded latent, no pixel crossfade and no re-encode). Differs from "
+        "'crossfade' because the VAE is nonlinear, so a latent-space lerp is not the encode of a "
+        "pixel-space lerp. 'identity' = "
+        "N_R tokens := the positive reference's tokens verbatim (no-op contrast, identity test). "
+        "'endpoint_only' = the negative branch drops the reference entirely (endpoint-only / "
+        "no-demonstration forward), contrasted on the video-token region only — the uncond-negative "
+        "DCG arm; the negative is exactly what an endpoint-only (no-reference) sample would predict. "
+        "'target_x0' (flavor b) = NO null forward pass: the null x0 is the pre-encoded pixel-dissolve of "
+        "the TARGET's own endpoints (prefix|crossfade-middle|suffix), combined at x0 level on the "
+        "denoise tokens only — ~half the cost, target-matched null. "
+        "'hold_swap' = swap the reference tokens for a pixel-space HOLD-then-swap of the reference's own "
+        "endpoints: hold the start frame, a short centered crossfade window (dcg_holdswap_window frames), "
+        "then hold the end frame — mimics the model's default late/abrupt transition shape. Same encode / "
+        "slice path as 'crossfade'; dcg_holdswap_window = n-1 reproduces 'crossfade' exactly. "
+        "'hold_start' = swap the reference tokens for the reference's FIRST frame held for all frames (a static start-scene null: no transition and no end look in the null; added 2026-09-25 for the start-hold probe). Same encode / slice path as 'crossfade'.",
+    )
+    dcg_holdswap_window: int = Field(
+        default=8,
+        ge=1,
+        description="'hold_swap' null only: width (in frames) of the centered crossfade window. The null "
+        "holds the reference's start frame for the first (n-1-W)//2 frames, ramps start->end linearly over "
+        "the W-frame window centered on frame (n-1)//2, then holds the end frame. W = n-1 reproduces the "
+        "full-length 'crossfade' ramp exactly. Inert for all other dcg_null_kind values.",
+    )
+    dcg_use_null_as_reference: bool = Field(
+        default=False,
+        description="Test knob (DCG OFF path): use the content-matched null N_R AS the positive "
+        "reference and run without contrast. Produces the genuine null-only generation that DCG "
+        "with w=0 must reproduce (identity test a). Ignored unless a null can be built.",
+    )
+    dcg_sigma_ramp: bool = Field(
+        default=False,
+        description="flavor-b ('target_x0') only: ramp the effective DCG weight as w_eff(sigma) = "
+        "1 + (dcg_scale - 1) * (sigma / sigma_max): full weight at high sigma, ->1 as sigma->0, which bounds "
+        "the ~1/sigma velocity blow-up of a FIXED x0 null at late (low-sigma) steps. Default False = "
+        "constant dcg_scale. "
+        "Inert for the forward-pass null kinds (crossfade/identity/endpoint_only).",
+    )
+
+    generate_audio: bool = Field(
+        default=True,
+        description="Whether to generate audio in validation samples. "
+        "Independent of training strategy setting - you can generate audio "
+        "in validation even when not training the audio branch.",
+    )
+
+    generate_video: bool = Field(
+        default=True,
+        description="Whether to generate video in validation samples. "
+        "Set to False for audio-only or v2a validation to save VRAM by skipping video VAE decoder loading. "
+        "When False, validation will only generate audio (requires generate_audio=True).",
+    )
+
+    skip_initial_validation: bool = Field(
+        default=False,
+        description="Skip validation video sampling at step 0 (beginning of training)",
+    )
+
+    include_reference_in_output: bool = Field(
+        default=False,
+        description="[DEPRECATED: use include_in_output on ReferenceCondition] "
+        "For video-to-video training: concatenate the original reference video side-by-side "
+        "with the generated output. The reference comes from the input video, not from the model's output.",
+    )
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, v: list[str] | None, info: ValidationInfo) -> list[str] | None:
+        """Validate that number of images (if provided) matches number of prompts."""
+        if v is None:
+            return None
+
+        num_prompts = len(info.data.get("prompts", []))
+        if v is not None and len(v) != num_prompts:
+            raise ValueError(f"Number of images ({len(v)}) must match number of prompts ({num_prompts})")
+
+        for image_path in v:
+            if not Path(image_path).exists():
+                raise ValueError(f"Image path '{image_path}' does not exist")
+
+        return v
+
+    @field_validator("reference_videos")
+    @classmethod
+    def validate_reference_videos(cls, v: list[str] | None, info: ValidationInfo) -> list[str] | None:
+        """Validate that number of reference videos (if provided) matches number of prompts."""
+        if v is None:
+            return None
+
+        num_prompts = len(info.data.get("prompts", []))
+        if v is not None and len(v) != num_prompts:
+            raise ValueError(f"Number of reference videos ({len(v)}) must match number of prompts ({num_prompts})")
+
+        for video_path in v:
+            if not Path(video_path).exists():
+                raise ValueError(f"Reference video path '{video_path}' does not exist")
+
+        return v
+
+    @model_validator(mode="after")
+    def convert_legacy_format(self) -> "ValidationConfig":
+        """Convert deprecated prompts/images/reference_videos to the new samples format."""
+        if self.prompts and not self.samples:
+            samples = []
+            for i, prompt in enumerate(self.prompts):
+                conditions: list[ValidationCondition] = []
+                if self.images and i < len(self.images):
+                    conditions.append(FirstFrameConditionConfig(image_or_video=self.images[i]))
+                if self.reference_videos and i < len(self.reference_videos):
+                    conditions.append(
+                        ReferenceConditionConfig(
+                            video=self.reference_videos[i],
+                            downscale_factor=self.reference_downscale_factor,
+                            include_in_output=self.include_reference_in_output,
+                        )
+                    )
+                samples.append(ValidationSample(prompt=prompt, conditions=conditions))
+            self.samples = samples
+        return self
+
+    @model_validator(mode="after")
+    def validate_scaled_reference_dimensions(self) -> "ValidationConfig":
+        """Validate that scaled reference dimensions are valid when reference_downscale_factor > 1."""
+        if self.reference_downscale_factor > 1:
+            width, height, _frames = self.video_dims
+
+            if width % self.reference_downscale_factor != 0:
+                raise ValueError(
+                    f"Width {width} is not evenly divisible by reference_downscale_factor "
+                    f"{self.reference_downscale_factor}. Choose a downscale factor that divides {width} evenly."
+                )
+            if height % self.reference_downscale_factor != 0:
+                raise ValueError(
+                    f"Height {height} is not evenly divisible by reference_downscale_factor "
+                    f"{self.reference_downscale_factor}. Choose a downscale factor that divides {height} evenly."
+                )
+
+            scaled_width = width // self.reference_downscale_factor
+            scaled_height = height // self.reference_downscale_factor
+
+            if scaled_width % 32 != 0:
+                raise ValueError(
+                    f"Scaled reference width {scaled_width} (from {width} / {self.reference_downscale_factor}) "
+                    f"is not divisible by 32. Choose a different downscale factor or adjust video_dims."
+                )
+            if scaled_height % 32 != 0:
+                raise ValueError(
+                    f"Scaled reference height {scaled_height} (from {height} / {self.reference_downscale_factor}) "
+                    f"is not divisible by 32. Choose a different downscale factor or adjust video_dims."
+                )
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_output_modality_requirements(self) -> "ValidationConfig":
+        """Validate output modality settings when validation is configured."""
+        has_validation = bool(self.prompts) or bool(self.samples)
+        if has_validation and not self.generate_video and not self.generate_audio:
+            raise ValueError(
+                "At least one of generate_video or generate_audio must be True when validation is configured."
+            )
+        return self
+
+
+class CheckpointsConfig(ConfigBaseModel):
+    """Configuration for model checkpointing during training"""
+
+    interval: int | None = Field(
+        default=None,
+        description="Number of steps between checkpoint saves. If None, intermediate checkpoints are disabled.",
+        gt=0,
+    )
+
+    keep_last_n: int = Field(
+        default=1,
+        description="Number of most recent checkpoints to keep. Set to -1 to keep all checkpoints.",
+        ge=-1,
+    )
+
+    precision: Literal["bfloat16", "float32"] = Field(
+        default="bfloat16",
+        description="Precision to use when saving checkpoint weights. Options: 'bfloat16' or 'float32'.",
+    )
+
+    no_resume: bool = Field(
+        default=False,
+        description="When True, ignore any saved training state and start from step 0. "
+        "Model weights from load_checkpoint are still loaded, but optimizer/scheduler "
+        "state and step counter are reset.",
+    )
+
+    save_training_state: Literal["full", "minimal", "off"] = Field(
+        default="minimal",
+        description="Save training state alongside checkpoints for resume. "
+        "'full': optimizer + scheduler + RNG + step (~800MB for LoRA, much larger for full fine-tuning). "
+        "'minimal': scheduler + RNG + step only (~few KB, sufficient for LoRA). "
+        "'off': nothing saved, resume not possible.",
+    )
+
+
+class HubConfig(ConfigBaseModel):
+    """Configuration for Hugging Face Hub integration"""
+
+    push_to_hub: bool = Field(default=False, description="Whether to push the model weights to the Hugging Face Hub")
+    hub_model_id: str | None = Field(
+        default=None, description="Hugging Face Hub repository ID (e.g., 'username/repo-name')"
+    )
+
+    @model_validator(mode="after")
+    def validate_hub_config(self) -> "HubConfig":
+        """Validate that hub_model_id is not None when push_to_hub is True."""
+        if self.push_to_hub and not self.hub_model_id:
+            raise ValueError("hub_model_id must be specified when push_to_hub is True")
+        return self
+
+
+class WandbConfig(ConfigBaseModel):
+    """Configuration for Weights & Biases logging"""
+
+    enabled: bool = Field(
+        default=False,
+        description="Whether to enable W&B logging",
+    )
+
+    project: str = Field(
+        default="ltxv-trainer",
+        description="W&B project name",
+    )
+
+    entity: str | None = Field(
+        default=None,
+        description="W&B username or team",
+    )
+
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Tags to add to the W&B run",
+    )
+
+    log_validation_videos: bool = Field(
+        default=True,
+        description="Whether to log validation videos to W&B",
+    )
+
+
+class FlowMatchingConfig(ConfigBaseModel):
+    """Configuration for flow matching training"""
+
+    timestep_sampling_mode: Literal["uniform", "shifted_logit_normal"] = Field(
+        default="shifted_logit_normal",
+        description="Mode to use for timestep sampling",
+    )
+
+    timestep_sampling_params: dict = Field(
+        default_factory=dict,
+        description="Parameters for timestep sampling",
+    )
+
+
+class LtxTrainerConfig(ConfigBaseModel):
+    """Unified configuration for LTXV training"""
+
+    # Sub-configurations
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    lora: LoraConfig | None = Field(default=None)
+    training_strategy: TrainingStrategyConfig = Field(
+        default_factory=TextToVideoConfig,
+        description="Training strategy configuration. Determines the training mode and its parameters.",
+    )
+    optimization: OptimizationConfig = Field(default_factory=OptimizationConfig)
+    acceleration: AccelerationConfig = Field(default_factory=AccelerationConfig)
+    data: DataConfig
+    validation: ValidationConfig = Field(default_factory=ValidationConfig)
+    checkpoints: CheckpointsConfig = Field(default_factory=CheckpointsConfig)
+    hub: HubConfig = Field(default_factory=HubConfig)
+    flow_matching: FlowMatchingConfig = Field(default_factory=FlowMatchingConfig)
+    wandb: WandbConfig = Field(default_factory=WandbConfig)
+
+    # General configuration
+    seed: int = Field(
+        default=42,
+        description="Random seed for reproducibility",
+    )
+
+    output_dir: str = Field(
+        default="outputs",
+        description="Directory to save model outputs",
+    )
+
+    # noinspection PyNestedDecorators
+    @field_validator("output_dir")
+    @classmethod
+    def expand_output_path(cls, v: str) -> str:
+        """Expand user home directory in output path."""
+        return str(Path(v).expanduser().resolve())
+
+    def _validate_data_dirs_exist(self) -> None:
+        """Verify that every directory declared by the training strategy exists under the data root.
+
+        No-op in sample-list mode: there is no ``preprocessed_data_root`` to scan, and
+        ``SampleListDataset`` performs a strictly stronger check — it verifies every declared
+        source is present on EVERY row and (with ``verify_sample_files``) stats each file.
+        """
+        if self.data.sample_list:
+            return
+        data_root = Path(self.data.preprocessed_data_root)
+        for dir_name in self.training_strategy.get_data_sources():
+            dir_path = data_root / dir_name
+            if not dir_path.is_dir():
+                raise ValueError(
+                    f"Required data directory '{dir_name}' does not exist under preprocessed_data_root: {dir_path}"
+                )
+
+    @model_validator(mode="after")
+    def validate_strategy_compatibility(self) -> "LtxTrainerConfig":
+        """Validate that training strategy and other configurations are compatible."""
+        self._validate_data_dirs_exist()
+
+        # Check that reference videos are provided when using video_to_video strategy
+        if self.training_strategy.name == "video_to_video" and self.validation.interval:
+            has_reference = bool(self.validation.reference_videos) or any(
+                cond.type == "reference" for sample in self.validation.samples for cond in sample.conditions
+            )
+            if not has_reference:
+                raise ValueError(
+                    "reference_videos or samples with reference conditions must be provided "
+                    "in validation config when using video_to_video strategy"
+                )
+
+        # Check that LoRA config is provided when training mode is lora
+        if self.model.training_mode == "lora" and self.lora is None:
+            raise ValueError("LoRA configuration must be provided when training_mode is 'lora'")
+
+        # Check that LoRA config is provided when using video_to_video strategy
+        if self.training_strategy.name == "video_to_video" and self.model.training_mode != "lora":
+            raise ValueError("Training mode must be 'lora' when using video_to_video strategy")
+
+        return self
